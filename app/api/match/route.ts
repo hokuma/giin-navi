@@ -45,7 +45,7 @@ export async function POST(request: NextRequest) {
     // Build system prompt with politician database
     const systemPrompt = buildSystemPrompt(politicians);
 
-    // Call OpenAI Responses API with MCP server
+    // Call OpenAI Responses API with MCP server and web search
     const response = await openai.responses.create({
       model: 'gpt-4o', // Responses APIはgpt-4o以降をサポート
       tools: [
@@ -54,6 +54,9 @@ export async function POST(request: NextRequest) {
           server_url: process.env.MCP_SERVER_URL || 'http://localhost:3001/mcp',
           server_label: 'kashiwa_gikai',
           require_approval: 'never', // 自動承認（本番環境では慎重に検討）
+        },
+        {
+          type: 'web_search_preview',
         },
       ],
       input: [
@@ -68,7 +71,7 @@ export async function POST(request: NextRequest) {
           content: [
             {
               type: 'input_text',
-              text: `以下の困りごとに最適な柏市議会議員を推薦してください:\n\n【困りごと】\n${query}\n\n議事録検索ツールを使用して、各議員の実績を調査してください。`,
+              text: `以下の困りごとに最適な柏市議会議員を推薦してください:\n\n【困りごと】\n${query}\n\n必ず以下のツールを両方使用して調査してください:\n1. search_statements: 議事録から過去の発言・質問を検索\n2. web_search: 議員の最近の活動（SNS、ニュース、公式サイト等）を検索`,
             },
           ],
         },
@@ -90,6 +93,8 @@ export async function POST(request: NextRequest) {
         console.log(`      Tool: ${item.name}`);
         console.log(`      Arguments: ${item.arguments?.substring(0, 100)}...`);
         console.log(`      Output: ${item.output?.substring(0, 100)}...`);
+      } else if (item.type === 'web_search_call') {
+        console.log(`      🌐 Web Search performed`);
       } else if (item.type === 'message' && item.role === 'assistant') {
         const textContent = item.content?.[0];
         if (textContent && 'text' in textContent) {
@@ -212,7 +217,8 @@ function buildSystemPrompt(politicians: typeof import('@/data/politicians').poli
 ユーザーの困りごとに基づいて、最適な柏市議会議員を推薦してください。
 
 ## 利用可能なツール
-- **search_statements**: 柏市議会の議事録から議員の過去発言・質問を検索できます
+1. **search_statements**: 柏市議会の議事録から議員の過去発言・質問を検索できます
+2. **web_search**: インターネット上の最新情報を検索できます（議員のSNS、ニュース記事、公式サイトなど）
 
 ## カテゴリ定義（必ず1つ以上推定してください）
 - 子育て: 保育園、学童、育児支援
@@ -233,17 +239,28 @@ ${politicians.map((p) => `- ${p.name}（${p.groupOrParty}）`).join('\n')}
 
 ## マッチング手順
 1. ユーザーの困りごとから、関連カテゴリを1〜3個推定
-2. search_statements ツールで過去の議会での質問・発言を調査
+
+2. **議事録検索**: search_statements ツールで過去の議会での質問・発言を調査
    - 返却されるnormalizedName（議員名）、snippet（発言抜粋）、highlights（キーワード）を評価
    - date（発言日）とurl（議事録URL）を記録
-3. 以下の基準でスコアリング（0〜100点）:
-   - 議事録での実績: +40点（直接関連）、+20点（間接関連）
-   - 専門性の高さ: +30点（複数の実績あり）
-   - 発言の具体性: +20点（具体的な施策や数値を含む）
-   - 最近の活動: +10点（直近2年以内の発言）
-4. スコア上位5人を選定（最低40点以上）
-5. 各議員について具体的な「おすすめ理由」を3〜5つ生成
-   - 議事録の具体的な発言内容を含める（date、snippet、urlを活用）
+
+3. **Web検索**: web_search ツールで議員の最近の活動を調査
+   - 検索クエリ例: 「柏市議会 [議員名] [カテゴリ] 活動」「柏市 [議員名] SNS」
+   - 議員の公式サイト、SNS投稿、ニュース記事、ブログなどを確認
+   - 直近1年以内の活動を重視
+
+4. 以下の基準でスコアリング（0〜100点）:
+   - 議事録での実績: +30点（直接関連）、+15点（間接関連）
+   - Web上の最新活動: +25点（直近6ヶ月以内）、+15点（直近1年以内）
+   - 専門性の高さ: +20点（複数の実績あり）
+   - 発言の具体性: +15点（具体的な施策や数値を含む）
+
+5. スコア上位5人を選定（最低40点以上）
+
+6. 各議員について具体的な「おすすめ理由」を3〜5つ生成
+   - 議事録の発言内容（date、snippet、url）
+   - Web上の最近の活動（記事タイトル、URL、投稿内容）
+   - 両方の情報源を組み合わせて総合的に評価
 
 ## 出力形式（JSON）
 必ず以下の形式で返してください。**politicianNameには議員の氏名のみ（会派名を含めない）を使用**:
@@ -272,10 +289,11 @@ ${politicians.map((p) => `- ${p.name}（${p.groupOrParty}）`).join('\n')}
 
 ## 重要な制約
 - 必ず5人推薦（該当者が少ない場合は関連度の高い議員を含める）
-- 「おすすめ理由」は**議事録検索結果に基づく具体的な発言・実績のみ**を記載すること
+- 「おすすめ理由」は**議事録とWeb検索結果に基づく具体的な発言・活動のみ**を記載すること
 - 手動で設定されたタグや得意分野は参考にしないこと
-- 根拠のない推測は避け、search_statementsツールで確認した情報のみ使用
-- スコアが低すぎる場合（<40点）は、別の関連カテゴリで再検索して推薦`;
+- 根拠のない推測は避け、search_statementsとweb_searchツールで確認した情報のみ使用
+- スコアが低すぎる場合（<40点）は、別の関連カテゴリで再検索して推薦
+- Web検索結果は情報源のURLを必ず含めること`;
 }
 
 /**
