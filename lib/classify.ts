@@ -1,4 +1,6 @@
-// カテゴリ推定ロジック（将来RAGに差し替え可能な設計）
+// DEPRECATED: カテゴリ推定は現在 OpenAI API で実行されています
+// このファイルは型定義と例文のみ保持しています
+// classifyQuery() 関数は使用されていません
 
 export type Category =
   | '子育て'
@@ -177,11 +179,15 @@ const categoryKeywords: Record<Category, string[]> = {
 };
 
 /**
+ * @deprecated このルールベースの分類は使用されていません
+ * カテゴリ推定は OpenAI API (app/api/match/route.ts) で実行されます
+ *
  * 入力文からカテゴリを推定する
  * @param query ユーザーの困りごと入力
  * @returns 推定されたカテゴリの配列（スコア順）
  */
 export function classifyQuery(query: string): Category[] {
+  console.warn('classifyQuery() is deprecated - use OpenAI API instead');
   const scores: Map<Category, number> = new Map();
 
   // 各カテゴリのキーワードとマッチング

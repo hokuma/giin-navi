@@ -165,21 +165,6 @@ export default function Home() {
                     <p className="text-sm text-gray-600">{politician.groupOrParty}</p>
                   </div>
 
-                  {/* 得意分野タグ */}
-                  <div className="mb-4">
-                    <p className="text-xs text-gray-500 mb-1">得意分野：</p>
-                    <div className="flex flex-wrap gap-1">
-                      {politician.tags.map((tag, i) => (
-                        <span
-                          key={i}
-                          className="bg-green-100 text-green-800 text-xs px-2 py-1 rounded"
-                        >
-                          {tag}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-
                   {/* おすすめ理由 */}
                   <div className="mb-4">
                     <p className="text-xs text-gray-500 mb-1">おすすめ理由：</p>
