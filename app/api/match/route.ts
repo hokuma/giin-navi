@@ -48,7 +48,7 @@ export async function POST(request: NextRequest) {
     const systemPrompt = buildSystemPrompt(politicians);
 
     // Call OpenAI Responses API with MCP server and web search
-    // Timeout: 60 seconds to ensure fast response
+    // Timeout: 120 seconds to ensure fast response
     const apiCallPromise = openai.responses.create({
       model: 'gpt-5-mini',
       tools: [
@@ -74,16 +74,16 @@ export async function POST(request: NextRequest) {
           content: [
             {
               type: 'input_text',
-              text: `困りごと: ${query}\n\n⏱️制約: 60秒以内完了必須。search_statements（議事録）は**キーワード検索のみ可（複数パターンOK）、議員名を含む個別検索は絶対禁止**。web_searchで補完。JSON形式のみ返却（\`\`\`json不可）`,
+              text: `困りごと: ${query}\n\n⏱️制約: 120秒以内完了必須。search_statements（議事録）は**1回のみ実行**（カテゴリキーワード1語のみで検索、議員名禁止）。web_searchで補完。JSON形式のみ返却（\`\`\`json不可）`,
             },
           ],
         },
       ],
     });
 
-    // Set 60-second timeout
+    // Set 120-second timeout
     const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error('API_TIMEOUT')), 60000)
+      setTimeout(() => reject(new Error('API_TIMEOUT')), 120000)
     );
 
     const response = await Promise.race([apiCallPromise, timeoutPromise]);
@@ -209,7 +209,7 @@ export async function POST(request: NextRequest) {
 
     // Handle timeout
     if (error instanceof Error && error.message === 'API_TIMEOUT') {
-      console.warn('⚠️ API timeout (60s) - falling back to random matching');
+      console.warn('⚠️ API timeout (120s) - falling back to random matching');
       return NextResponse.json({
         query,
         categories: [],
@@ -232,11 +232,11 @@ export async function POST(request: NextRequest) {
  * Build system prompt with politician database
  */
 function buildSystemPrompt(politicians: typeof import('@/data/politicians').politicians): string {
-  return `柏市議員ナビAI: 困りごとに最適な柏市議会議員5人を60秒以内に推薦
+  return `柏市議員ナビAI: 困りごとに最適な柏市議会議員5人を120秒以内に推薦
 
-## ツール使用制限（速度最優先）
-- search_statements: **キーワード検索のみ可**（複数パターンOK: "保育園"/"子育て支援"など）。**議員名を含む検索は絶対禁止**
-- web_search: 優先使用。カテゴリや議員名で検索
+## ツール使用制限（速度最優先・厳守）
+- search_statements: **1回のみ実行**。カテゴリキーワード1語のみで検索（例: "保育園"、"道路"、"防災"）。**議員名禁止・複数検索禁止**
+- web_search: 優先使用。カテゴリや議員名で検索可（最大2回）
 
 ## カテゴリ
 子育て/福祉/教育/交通・道路/防災/環境/住宅・都市計画/高齢者/地域経済/行政・手続き
@@ -244,13 +244,13 @@ function buildSystemPrompt(politicians: typeof import('@/data/politicians').poli
 ## 議員（36人）
 ${politicians.map((p) => `${p.name}（${p.groupOrParty}）`).join(', ')}
 
-## 手順（効率最優先）
-1. カテゴリ推定（1個）
-2. search_statements: キーワードで検索（複数パターン可）。**議員名での個別検索は絶対禁止**
-3. web_search: 「柏市議会 [カテゴリ] 議員」で検索
-4. スコアリング: Web60点+議事録20点+具体性20点
+## 手順（厳密に従う）
+1. カテゴリ推定（1個のみ）
+2. search_statements: カテゴリの代表キーワード1語で**1回だけ**検索（例: "子育て"→"保育園"）
+3. web_search: 「柏市議会 [カテゴリ]」で1～2回検索
+4. スコアリング: 議事録マッチ50点+Web活動30点+具体性20点
 5. 上位5人選定
-6. 理由を3個作成
+6. 各議員の理由を3個作成
 
 ## 出力（JSON必須）
 {
@@ -264,7 +264,7 @@ ${politicians.map((p) => `${p.name}（${p.groupOrParty}）`).join(', ')}
   ]
 }
 
-制約: 必ず5人/JSON形式厳守/60秒以内/議員名を含むsearch_statements検索は絶対禁止`;
+制約: 必ず5人/JSON形式厳守/120秒以内/search_statementsは1回のみ/複数検索は絶対禁止`;
 }
 
 /**
