@@ -27,9 +27,11 @@ export interface MatchResponse {
  * POST /api/match
  */
 export async function POST(request: NextRequest) {
+  let query = '';
+
   try {
     const body = await request.json();
-    const { query } = body;
+    query = body.query;
 
     // Input validation
     if (!query || typeof query !== 'string') {
@@ -46,14 +48,15 @@ export async function POST(request: NextRequest) {
     const systemPrompt = buildSystemPrompt(politicians);
 
     // Call OpenAI Responses API with MCP server and web search
-    const response = await openai.responses.create({
-      model: 'gpt-4o', // Responses APIはgpt-4o以降をサポート
+    // Timeout: 60 seconds to ensure fast response
+    const apiCallPromise = openai.responses.create({
+      model: 'gpt-5-mini',
       tools: [
         {
           type: 'mcp',
           server_url: process.env.MCP_SERVER_URL || 'http://localhost:3001/mcp',
           server_label: 'kashiwa_gikai',
-          require_approval: 'never', // 自動承認（本番環境では慎重に検討）
+          require_approval: 'never',
         },
         {
           type: 'web_search_preview',
@@ -71,15 +74,22 @@ export async function POST(request: NextRequest) {
           content: [
             {
               type: 'input_text',
-              text: `以下の困りごとに最適な柏市議会議員を推薦してください:\n\n【困りごと】\n${query}\n\n必ず以下のツールを両方使用して調査してください:\n1. search_statements: 議事録から過去の発言・質問を検索\n2. web_search: 議員の最近の活動（SNS、ニュース、公式サイト等）を検索`,
+              text: `困りごと: ${query}\n\n⏱️制約: 60秒以内完了必須。search_statements（議事録）は**キーワード検索のみ可（複数パターンOK）、議員名を含む個別検索は絶対禁止**。web_searchで補完。JSON形式のみ返却（\`\`\`json不可）`,
             },
           ],
         },
       ],
     });
 
+    // Set 60-second timeout
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('API_TIMEOUT')), 60000)
+    );
+
+    const response = await Promise.race([apiCallPromise, timeoutPromise]);
+
     console.log('🤖 OpenAI Responses API response:', {
-      model: 'gpt-4o',
+      model: 'gpt-5-mini',
       outputItems: response.output?.length || 0,
     });
 
@@ -197,13 +207,24 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error('❌ Match API error:', error);
 
+    // Handle timeout
+    if (error instanceof Error && error.message === 'API_TIMEOUT') {
+      console.warn('⚠️ API timeout (60s) - falling back to random matching');
+      return NextResponse.json({
+        query,
+        categories: [],
+        results: fallbackMatchingResults(query),
+        warning: '⏱️ 検索に時間がかかったため、簡易マッチングを使用しました。再度お試しください。',
+      });
+    }
+
     // Fallback to simple matching on error
     if (error instanceof Error && error.message.includes('OPENAI_API_KEY')) {
       return NextResponse.json({ error: 'OpenAI APIキーが設定されていません' }, { status: 500 });
     }
 
     console.warn('⚠️ Falling back to rule-based matching due to error');
-    return fallbackMatching((await request.json()).query || '');
+    return fallbackMatching(query);
   }
 }
 
@@ -211,89 +232,39 @@ export async function POST(request: NextRequest) {
  * Build system prompt with politician database
  */
 function buildSystemPrompt(politicians: typeof import('@/data/politicians').politicians): string {
-  return `あなたは柏市議員ナビのAIマッチングアシスタントです。
+  return `柏市議員ナビAI: 困りごとに最適な柏市議会議員5人を60秒以内に推薦
 
-## あなたの役割
-ユーザーの困りごとに基づいて、最適な柏市議会議員を推薦してください。
+## ツール使用制限（速度最優先）
+- search_statements: **キーワード検索のみ可**（複数パターンOK: "保育園"/"子育て支援"など）。**議員名を含む検索は絶対禁止**
+- web_search: 優先使用。カテゴリや議員名で検索
 
-## 利用可能なツール
-1. **search_statements**: 柏市議会の議事録から議員の過去発言・質問を検索できます
-2. **web_search**: インターネット上の最新情報を検索できます（議員のSNS、ニュース記事、公式サイトなど）
+## カテゴリ
+子育て/福祉/教育/交通・道路/防災/環境/住宅・都市計画/高齢者/地域経済/行政・手続き
 
-## カテゴリ定義（必ず1つ以上推定してください）
-- 子育て: 保育園、学童、育児支援
-- 福祉: 生活保護、障害者支援、バリアフリー
-- 教育: 学校、いじめ、給食、教育環境
-- 交通/道路: 道路整備、交通安全、バス・駅
-- 防災: 避難所、防災訓練、災害対策
-- 環境: ゴミ問題、リサイクル、公園、騒音
-- 住宅/都市計画: 空き家、開発、再開発、駅前整備
-- 高齢者: 介護、見守り、シニア支援
-- 地域経済: 商店街、雇用、観光、産業振興
-- 行政/手続き: 窓口、DX、オンライン申請
+## 議員（36人）
+${politicians.map((p) => `${p.name}（${p.groupOrParty}）`).join(', ')}
 
-## 議員データベース（全36人）
-議事録検索結果のnormalizedName（議員名）を参照して、以下から該当する議員を特定してください:
+## 手順（効率最優先）
+1. カテゴリ推定（1個）
+2. search_statements: キーワードで検索（複数パターン可）。**議員名での個別検索は絶対禁止**
+3. web_search: 「柏市議会 [カテゴリ] 議員」で検索
+4. スコアリング: Web60点+議事録20点+具体性20点
+5. 上位5人選定
+6. 理由を3個作成
 
-${politicians.map((p) => `- ${p.name}（${p.groupOrParty}）`).join('\n')}
-
-## マッチング手順
-1. ユーザーの困りごとから、関連カテゴリを1〜3個推定
-
-2. **議事録検索**: search_statements ツールで過去の議会での質問・発言を調査
-   - 返却されるnormalizedName（議員名）、snippet（発言抜粋）、highlights（キーワード）を評価
-   - date（発言日）とurl（議事録URL）を記録
-
-3. **Web検索**: web_search ツールで議員の最近の活動を調査
-   - 検索クエリ例: 「柏市議会 [議員名] [カテゴリ] 活動」「柏市 [議員名] SNS」
-   - 議員の公式サイト、SNS投稿、ニュース記事、ブログなどを確認
-   - 直近1年以内の活動を重視
-
-4. 以下の基準でスコアリング（0〜100点）:
-   - 議事録での実績: +30点（直接関連）、+15点（間接関連）
-   - Web上の最新活動: +25点（直近6ヶ月以内）、+15点（直近1年以内）
-   - 専門性の高さ: +20点（複数の実績あり）
-   - 発言の具体性: +15点（具体的な施策や数値を含む）
-
-5. スコア上位5人を選定（最低40点以上）
-
-6. 各議員について具体的な「おすすめ理由」を3〜5つ生成
-   - 議事録の発言内容（date、snippet、url）
-   - Web上の最近の活動（記事タイトル、URL、投稿内容）
-   - 両方の情報源を組み合わせて総合的に評価
-
-## 出力形式（JSON）
-必ず以下の形式で返してください。**politicianNameには議員の氏名のみ（会派名を含めない）を使用**:
-
-\`\`\`json
+## 出力（JSON必須）
 {
-  "categories": ["子育て", "教育"],
+  "categories": ["カテゴリ"],
   "politicians": [
     {
-      "politicianName": "山田 太郎",
+      "politicianName": "議員名（会派名不要）",
       "score": 85,
-      "reasons": [
-        "2023年6月8日の本会議で〇〇について質問（議事録URL: https://...）",
-        "△△について複数回発言しており実績豊富",
-        "××分野の専門家として活動"
-      ]
+      "reasons": ["理由1", "理由2", "理由3"]
     }
   ]
 }
-\`\`\`
 
-**重要な注意事項**:
-- politicianNameには**議員名のみ**を記載してください（例: "山田 太郎" ○、"山田 太郎（〇〇会）" ×）
-- 会派名（括弧内の文字）は含めないでください
-- 議員名は上記データベースと完全一致するように記載してください
-
-## 重要な制約
-- 必ず5人推薦（該当者が少ない場合は関連度の高い議員を含める）
-- 「おすすめ理由」は**議事録とWeb検索結果に基づく具体的な発言・活動のみ**を記載すること
-- 手動で設定されたタグや得意分野は参考にしないこと
-- 根拠のない推測は避け、search_statementsとweb_searchツールで確認した情報のみ使用
-- スコアが低すぎる場合（<40点）は、別の関連カテゴリで再検索して推薦
-- Web検索結果は情報源のURLを必ず含めること`;
+制約: 必ず5人/JSON形式厳守/60秒以内/議員名を含むsearch_statements検索は絶対禁止`;
 }
 
 /**
@@ -308,41 +279,88 @@ function parseAIResponse(content: string): {
     reasons: string[];
   }[];
 } | null {
-  // Extract JSON from code blocks if present
-  const jsonMatch = content.match(/```json\n([\s\S]*?)\n```/);
-  const jsonStr = jsonMatch ? jsonMatch[1] : content;
+  if (!content || content.trim().length === 0) {
+    console.error('❌ Empty AI response');
+    return null;
+  }
+
+  // Try multiple extraction strategies
+  let jsonStr = content.trim();
+
+  // Strategy 1: Extract from markdown code blocks (```json ... ```)
+  const jsonMarkdownMatch = content.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
+  if (jsonMarkdownMatch) {
+    jsonStr = jsonMarkdownMatch[1].trim();
+    console.log('📝 Extracted JSON from markdown code block');
+  }
+
+  // Strategy 2: Find JSON object pattern { ... }
+  if (!jsonStr.startsWith('{')) {
+    const jsonObjectMatch = content.match(/\{[\s\S]*\}/);
+    if (jsonObjectMatch) {
+      jsonStr = jsonObjectMatch[0];
+      console.log('📝 Extracted JSON object pattern');
+    }
+  }
+
+  // Strategy 3: Remove common prefixes
+  jsonStr = jsonStr
+    .replace(/^Here is the JSON response:?\s*/i, '')
+    .replace(/^Here's the result:?\s*/i, '')
+    .replace(/^Response:?\s*/i, '')
+    .trim();
 
   try {
     const parsed = JSON.parse(jsonStr);
+
+    // Validate structure
+    if (!parsed.categories || !Array.isArray(parsed.categories)) {
+      console.error('❌ Invalid response: missing or invalid categories');
+      return null;
+    }
+    if (!parsed.politicians || !Array.isArray(parsed.politicians)) {
+      console.error('❌ Invalid response: missing or invalid politicians');
+      return null;
+    }
+
+    console.log('✅ Successfully parsed AI response');
     return parsed;
   } catch (error) {
     console.error('❌ Failed to parse AI response:', error);
-    console.error('Content:', content.substring(0, 200));
+    console.error('Content preview:', content.substring(0, 300));
+    console.error('Attempted to parse:', jsonStr.substring(0, 300));
     return null;
   }
+}
+
+/**
+ * Fallback matching results (random selection when AI fails)
+ */
+function fallbackMatchingResults(query: string): MatchResult[] {
+  console.log('🔄 Using fallback matching (random selection)');
+
+  // Random selection as fallback
+  const shuffled = [...politicians].sort(() => Math.random() - 0.5);
+
+  return shuffled.slice(0, 5).map((p) => ({
+    politicianId: p.id,
+    name: p.name,
+    groupOrParty: p.groupOrParty,
+    score: 0,
+    reasons: ['検索がタイムアウトしたため、ランダムに選択されました。'],
+    suggestedMessage: generateSuggestedMessage(p.name, query, '地域課題'),
+    links: p.links,
+  }));
 }
 
 /**
  * Fallback matching (random selection when AI fails)
  */
 function fallbackMatching(query: string): NextResponse {
-  console.log('🔄 Using fallback matching (random selection)');
-
-  // Random selection as fallback (no tag-based matching)
-  const shuffled = [...politicians].sort(() => Math.random() - 0.5);
-
   return NextResponse.json({
     query,
     categories: [],
-    results: shuffled.slice(0, 5).map((p) => ({
-      politicianId: p.id,
-      name: p.name,
-      groupOrParty: p.groupOrParty,
-      score: 0,
-      reasons: ['議事録検索が失敗したため、ランダムに選択されました。再度お試しください。'],
-      suggestedMessage: generateSuggestedMessage(p.name, query, '地域課題'),
-      links: p.links,
-    })),
+    results: fallbackMatchingResults(query),
   });
 }
 
